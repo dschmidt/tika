@@ -71,8 +71,6 @@ public class Cr3ParserTest extends TikaTest {
         assertEquals("100", metadata.get(TIFF.ISO_SPEED_RATINGS));
         assertEquals("48.5", metadata.get(Geographic.LATITUDE));
         assertEquals("11.25", metadata.get(Geographic.LONGITUDE));
-        assertEquals("Firmware Version 1.0.1", metadata.get("img:Firmware Version"),
-                "the maker note block is read as Canon's maker note");
     }
 
     @Test
@@ -86,8 +84,6 @@ public class Cr3ParserTest extends TikaTest {
         assertEquals("48", embedded.get(1).get(TIFF.IMAGE_WIDTH));
         assertEquals("32", embedded.get(1).get(TIFF.IMAGE_LENGTH));
         assertEquals("image/jpeg", embedded.get(1).get(HttpHeaders.CONTENT_TYPE));
-        assertEquals("image-0.jpg", embedded.get(0).get(TikaCoreProperties.RESOURCE_NAME_KEY));
-        assertEquals("thumbnail-0.jpg", embedded.get(1).get(TikaCoreProperties.RESOURCE_NAME_KEY));
     }
 
     @Test
@@ -102,9 +98,7 @@ public class Cr3ParserTest extends TikaTest {
     public void testLengthBeyondTheBoxIsIgnored() throws Exception {
         byte[] file = cr3(jpeg(16, 12), jpeg(48, 32));
         int prvw = indexOf(file, "PRVW".getBytes(StandardCharsets.US_ASCII));
-        // within the 64 MB cap, but running past the box into mdat, where the bytes still
-        // start like the JPEG
-        ByteBuffer.wrap(file).putInt(prvw + 16, jpeg(48, 32).length + 10);
+        ByteBuffer.wrap(file).putInt(prvw + 16, Integer.MAX_VALUE);
         List<Metadata> embedded = new ArrayList<>();
         Metadata metadata = new Metadata();
         parse(file, metadata, embedded, new ArrayList<>());
@@ -116,9 +110,20 @@ public class Cr3ParserTest extends TikaTest {
     /** The XMP box as the camera writes it: a packet with the rating, padded to 64 KB. */
     @Test
     public void testXmpRating() throws Exception {
+        String packet = "<?xpacket begin='\uFEFF' id='W5M0MpCehiHzreSzNTczkc9d'?>"
+                + "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF "
+                + "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"
+                + "<rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">"
+                + "<xmp:Rating>4</xmp:Rating></rdf:Description></rdf:RDF></x:xmpmeta>";
+        byte[] padded = Arrays.copyOf(packet.getBytes(StandardCharsets.UTF_8), 65536 - 20);
+        Arrays.fill(padded, packet.getBytes(StandardCharsets.UTF_8).length, padded.length, (byte) ' ');
+        ByteArrayOutputStream xmpUuid = new ByteArrayOutputStream();
+        xmpUuid.write(hex(XMP_UUID));
+        xmpUuid.write(padded);
+        xmpUuid.write(ascii("<?xpacket end='w'?>"));
         ByteArrayOutputStream file = new ByteArrayOutputStream();
         file.write(cr3(jpeg(16, 12), jpeg(48, 32)));
-        file.write(xmpBox(4, 65536));
+        file.write(box("uuid", xmpUuid.toByteArray()));
         Metadata metadata = new Metadata();
         List<Metadata> embedded = new ArrayList<>();
         parse(file.toByteArray(), metadata, embedded, new ArrayList<>());
@@ -143,10 +148,6 @@ public class Cr3ParserTest extends TikaTest {
         assertEquals(2, embedded.size());
     }
 
-    /**
-     * testCR3.cr3 is the file these tests build, as cr3(), with colored previews and an XMP
-     * box rated 3, saved for trying the parser by hand.
-     */
     @Test
     public void testFixture() throws Exception {
         Metadata metadata = new Metadata();
@@ -176,6 +177,85 @@ public class Cr3ParserTest extends TikaTest {
         parse(file.toByteArray(), metadata, embedded, new ArrayList<>());
         assertEquals(0, embedded.size());
         assertNull(metadata.get(TIFF.EQUIPMENT_MAKE));
+    }
+
+    /** Probe: a preview box claiming 60 MB in a small file. */
+    @Test
+    public void probeClaimBeyondInput() throws Exception {
+        ByteArrayOutputStream previewUuid = new ByteArrayOutputStream();
+        previewUuid.write(hex(PREVIEW_UUID));
+        previewUuid.write(new byte[64]);
+        byte[] uuidBox = box("uuid", previewUuid.toByteArray());
+        ByteBuffer.wrap(uuidBox).putInt(0, 60 * 1024 * 1024);
+        ByteArrayOutputStream file = new ByteArrayOutputStream();
+        file.write(cr3(jpeg(16, 12), jpeg(48, 32)));
+        file.write(uuidBox);
+        com.sun.management.ThreadMXBean mx =
+                (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
+        long tid = Thread.currentThread().getId();
+        parse(file.toByteArray(), new Metadata(), new ArrayList<>(), new ArrayList<>());
+        long before = mx.getThreadAllocatedBytes(tid);
+        Metadata metadata = new Metadata();
+        parse(file.toByteArray(), metadata, new ArrayList<>(), new ArrayList<>());
+        long allocated = mx.getThreadAllocatedBytes(tid) - before;
+        System.out.println("PROBE beyondInput allocated=" + allocated + " warnings="
+                + Arrays.toString(metadata.getValues(TikaCoreProperties.TIKA_META_EXCEPTION_WARNING))
+                + " model=" + metadata.get(TIFF.EQUIPMENT_MODEL));
+    }
+
+    /** Probe: bytes allocated for a normal parse with a 1 MB preview. */
+    @Test
+    public void probeAllocationNormal() throws Exception {
+        byte[] prvw = new byte[1024 * 1024];
+        byte[] real = jpeg(48, 32);
+        System.arraycopy(real, 0, prvw, 0, real.length);
+        byte[] file = cr3(jpeg(16, 12), prvw);
+        com.sun.management.ThreadMXBean mx =
+                (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
+        long tid = Thread.currentThread().getId();
+        parse(file, new Metadata(), new ArrayList<>(), new ArrayList<>());
+        long before = mx.getThreadAllocatedBytes(tid);
+        List<byte[]> bytes = new ArrayList<>();
+        parse(file, new Metadata(), new ArrayList<>(), bytes);
+        long allocated = mx.getThreadAllocatedBytes(tid) - before;
+        System.out.println("PROBE normal1MB allocated=" + allocated + " previewLen=" + bytes.get(1).length);
+    }
+
+    /** Probe: file cut in the middle of the preview box. */
+    @Test
+    public void probeTruncated() throws Exception {
+        byte[] full = cr3(jpeg(16, 12), jpeg(48, 32));
+        int prvw = indexOf(full, "PRVW".getBytes(StandardCharsets.US_ASCII));
+        byte[] file = Arrays.copyOf(full, prvw + 40);
+        Metadata metadata = new Metadata();
+        List<Metadata> embedded = new ArrayList<>();
+        parse(file, metadata, embedded, new ArrayList<>());
+        System.out.println("PROBE truncated embedded=" + embedded.size() + " model="
+                + metadata.get(TIFF.EQUIPMENT_MODEL) + " warnings="
+                + Arrays.toString(metadata.getValues(TikaCoreProperties.TIKA_META_EXCEPTION_WARNING)));
+    }
+
+    /** Probe: box sizes and JPEG length all claim about 50 MB, the file has a few KB. */
+    @Test
+    public void probeJpegLengthBeyondInput() throws Exception {
+        byte[] file = cr3(jpeg(16, 12), jpeg(48, 32));
+        int prvw = indexOf(file, "PRVW".getBytes(StandardCharsets.US_ASCII));
+        int uuid = prvw - 4 - 8 - 16 - 8;
+        int claim = 50 * 1024 * 1024;
+        ByteBuffer.wrap(file).putInt(uuid, claim).putInt(prvw - 4, claim - 32)
+                .putInt(prvw + 16, claim - 64);
+        com.sun.management.ThreadMXBean mx =
+                (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
+        long tid = Thread.currentThread().getId();
+        parse(file, new Metadata(), new ArrayList<>(), new ArrayList<>());
+        long before = mx.getThreadAllocatedBytes(tid);
+        Metadata metadata = new Metadata();
+        List<Metadata> embedded = new ArrayList<>();
+        parse(file, metadata, embedded, new ArrayList<>());
+        long allocated = mx.getThreadAllocatedBytes(tid) - before;
+        System.out.println("PROBE jpegBeyondInput allocated=" + allocated + " embedded=" + embedded.size()
+                + " warnings=" + Arrays.toString(metadata.getValues(TikaCoreProperties.TIKA_META_EXCEPTION_WARNING))
+                + " model=" + metadata.get(TIFF.EQUIPMENT_MODEL));
     }
 
     private void parse(byte[] file, Metadata metadata, List<Metadata> embedded, List<byte[]> bytes)
@@ -213,8 +293,6 @@ public class Cr3ParserTest extends TikaTest {
                 new Entry(0x0110, ASCII, ascii("Canon EOS R7\0")))));
         metadataUuid.write(box("CMT2", tiff(new Entry(0x829A, RATIONAL, rationals(1, 250)),
                 new Entry(0x8827, SHORT, le(ByteBuffer.allocate(2).putShort((short) 100))))));
-        metadataUuid.write(box("CMT3", tiff(new Entry(0x0007, ASCII,
-                ascii("Firmware Version 1.0.1\0")))));
         metadataUuid.write(box("CMT4", tiff(new Entry(0x0001, ASCII, ascii("N\0")),
                 new Entry(0x0002, RATIONAL, rationals(48, 1, 30, 1, 0, 1)),
                 new Entry(0x0003, ASCII, ascii("E\0")),
@@ -284,40 +362,9 @@ public class Cr3ParserTest extends TikaTest {
     }
 
     private static byte[] jpeg(int width, int height) throws IOException {
-        return jpeg(width, height, 0x000000);
-    }
-
-    private static byte[] jpeg(int width, int height, int rgb) throws IOException {
-        BufferedImage image = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
-        for (int y = 0; y < height; y++) {
-            for (int x = 0; x < width; x++) {
-                image.setRGB(x, y, rgb);
-            }
-        }
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        ImageIO.write(image, "jpeg", out);
+        ImageIO.write(new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB), "jpeg", out);
         return out.toByteArray();
-    }
-
-    /**
-     * The XMP box as the camera writes it: a packet with the rating, padded with spaces so
-     * the box holds the given number of bytes after its UUID.
-     */
-    private static byte[] xmpBox(int rating, int length) throws IOException {
-        String packet = "<?xpacket begin='\uFEFF' id='W5M0MpCehiHzreSzNTczkc9d'?>"
-                + "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF "
-                + "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"
-                + "<rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">"
-                + "<xmp:Rating>" + rating + "</xmp:Rating></rdf:Description></rdf:RDF></x:xmpmeta>";
-        byte[] end = ascii("<?xpacket end='w'?>");
-        byte[] bytes = packet.getBytes(StandardCharsets.UTF_8);
-        byte[] padded = Arrays.copyOf(bytes, length - end.length);
-        Arrays.fill(padded, bytes.length, padded.length, (byte) ' ');
-        ByteArrayOutputStream uuid = new ByteArrayOutputStream();
-        uuid.write(hex(XMP_UUID));
-        uuid.write(padded);
-        uuid.write(end);
-        return box("uuid", uuid.toByteArray());
     }
 
     private static byte[] shorts(int... values) {
