@@ -220,7 +220,7 @@ public class MP4Parser implements Parser, Initializable {
     }
 
     private SubtitleTracks readSubtitles(TikaInputStream tis, Metadata metadata,
-                                         ParseContext context) {
+                                                ParseContext context) {
         try {
             if (!cheapRandomAccess(tis)) {
                 return null;
