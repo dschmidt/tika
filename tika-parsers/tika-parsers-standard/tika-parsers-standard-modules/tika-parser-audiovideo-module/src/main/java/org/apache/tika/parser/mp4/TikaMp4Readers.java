@@ -34,8 +34,8 @@ import com.drew.lang.KeyValuePair;
 import com.drew.lang.Rational;
 import com.drew.metadata.Directory;
 import com.drew.metadata.Tag;
+import com.drew.metadata.mov.metadata.QuickTimeLivePhotoDirectory;
 import com.drew.metadata.mov.metadata.QuickTimeMetadataDirectory;
-import com.drew.metadata.mp4.LivePhotoDirectory;
 import com.drew.metadata.mp4.Mp4Directory;
 import com.drew.metadata.mp4.media.Mp4MediaDirectory;
 import com.drew.metadata.mp4.media.Mp4SoundDirectory;
@@ -85,7 +85,7 @@ final class TikaMp4Readers {
         });
         TikaUserDataBox userData = new TikaUserDataBox(metadata, xhtml, parseContext);
         root.put(TikaUserDataBox.class, userData);
-        READERS.computeIfAbsent(maxBoxSize, limit -> Mp4MetadataReader.compile(readers(), limit))
+        READERS.computeIfAbsent(maxBoxSize, limit -> Mp4MetadataReader.compile(readers()).withMaxBufferedPayload(limit))
                 .read(stream, root);
         userData.addMetadata(mp4Metadata);
         addQuickTimeKeys(mp4Metadata, metadata);
@@ -152,8 +152,8 @@ final class TikaMp4Readers {
             } else if (directory instanceof Mp4VideoDirectory) {
                 setFourCC(directory, Mp4VideoDirectory.TAG_COMPRESSION_TYPE_RAW, Video.FOURCC, metadata);
                 addBitrate(directory, Mp4VideoDirectory.TAG_AVERAGE_BITRATE, Video.BITRATE, metadata);
-            } else if (directory instanceof LivePhotoDirectory) {
-                Rational time = directory.getRational(LivePhotoDirectory.TAG_STILL_IMAGE_TIME);
+            } else if (directory instanceof QuickTimeLivePhotoDirectory) {
+                Rational time = directory.getRational(QuickTimeLivePhotoDirectory.TAG_STILL_IMAGE_TIME);
                 if (time != null && time.getDenominator() > 0 && time.getNumerator() >= 0
                         && time.getNumerator() <= Long.MAX_VALUE / 1_000_000L) {
                     metadata.set(QuickTime.STILL_IMAGE_TIME,
